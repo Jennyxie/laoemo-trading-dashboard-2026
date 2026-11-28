@@ -17,6 +17,71 @@ const fmt=(n:number)=>Number.isFinite(n)
  ? n.toLocaleString("en-US",{maximumFractionDigits:2})
  : "—";
 
+
+type Candle={time:number;open:number;high:number;low:number;close:number;volume:number};
+type ScanCheck={label:string;passed:boolean};
+type ScanItem={name:string;direction:Direction|"NEUTRAL";score:number;status:string;checks:ScanCheck[];description:string};
+type ScanState={items:ScanItem[];updatedAt:number;loading:boolean;error:string};
+
+const avg=(values:number[])=>values.length?values.reduce((a,b)=>a+b,0)/values.length:0;
+const sma=(candles:Candle[],n:number)=>avg(candles.slice(-n).map(c=>c.close));
+function trendOf(c:Candle[]):Direction|"NEUTRAL"{
+ if(c.length<55)return "NEUTRAL";
+ const a=c.slice(-20),b=c.slice(-40,-20);
+ const hh=Math.max(...a.map(x=>x.high))>Math.max(...b.map(x=>x.high));
+ const hl=Math.min(...a.map(x=>x.low))>Math.min(...b.map(x=>x.low));
+ const lh=Math.max(...a.map(x=>x.high))<Math.max(...b.map(x=>x.high));
+ const ll=Math.min(...a.map(x=>x.low))<Math.min(...b.map(x=>x.low));
+ const fast=sma(c,20),slow=sma(c,50),last=c[c.length-1].close;
+ if(hh&&hl&&fast>slow&&last>fast)return "LONG";
+ if(lh&&ll&&fast<slow&&last<fast)return "SHORT";
+ return "NEUTRAL";
+}
+function scanStrategies(d1raw:Candle[],h4raw:Candle[],h1raw:Candle[]):ScanItem[]{
+ // API returns the current candle too; exclude it so only closed candles confirm rules.
+ const d1=d1raw.slice(0,-1),h4=h4raw.slice(0,-1),h1=h1raw.slice(0,-1);
+ if(d1.length<55||h4.length<30||h1.length<30)return [];
+ const trend=trendOf(d1),last4=h4[h4.length-1],last1=h1[h1.length-1],prev1=h1[h1.length-2];
+ const prior4=h4.slice(-21,-1),res=Math.max(...prior4.map(c=>c.high)),sup=Math.min(...prior4.map(c=>c.low));
+ const volAvg=avg(h4.slice(-21,-1).map(c=>c.volume));
+ const volOK=volAvg>0&&last4.volume>=volAvg*1.3;
+ const breakoutLong=trend==="LONG"&&last4.close>res&&volOK;
+ const breakoutShort=trend==="SHORT"&&last4.close<sup&&volOK;
+ const h1Long=last1.close>prev1.high,h1Short=last1.close<prev1.low;
+ const ma20=sma(h4,20),nearMA=ma20>0&&Math.abs(last4.close-ma20)/ma20<=0.015;
+ const pullLong=trend==="LONG"&&nearMA&&last4.close>=ma20;
+ const pullShort=trend==="SHORT"&&nearMA&&last4.close<=ma20;
+ const sweepLow=last4.low<sup&&last4.close>sup;
+ const sweepHigh=last4.high>res&&last4.close<res;
+ const reversalLong=sweepLow&&last1.close>last1.open&&h1Long;
+ const reversalShort=sweepHigh&&last1.close<last1.open&&h1Short;
+ const item=(name:string,direction:Direction|"NEUTRAL",checks:ScanCheck[],description:string):ScanItem=>{
+  const score=Math.round(checks.filter(x=>x.passed).length/checks.length*100);
+  const status=score===100?"条件满足":score>=60?"等待确认":score>=30?"观察机会":"条件不足";
+  return {name,direction,score,status,checks,description};
+ };
+ return [
+  item("A · 趋势突破",trend,[
+   {label:"D1 趋势方向明确",passed:trend!=="NEUTRAL"},
+   {label:"4H 收盘突破近 20 根结构高 / 低点",passed:breakoutLong||breakoutShort},
+   {label:"4H 成交量达到均量 1.3 倍",passed:volOK},
+   {label:"1H 收盘突破前一根高 / 低点",passed:trend==="LONG"?h1Long:trend==="SHORT"?h1Short:false}
+  ],"日线过滤方向，4H 收盘突破并放量，1H 再确认。当前版本将回踩作为后续人工确认项。"),
+  item("B · 趋势回调",trend,[
+   {label:"D1 趋势方向明确",passed:trend!=="NEUTRAL"},
+   {label:"4H 回到 EMA/SMA20 附近 1.5% 区域",passed:nearMA},
+   {label:"4H 收盘仍保持趋势方向",passed:pullLong||pullShort},
+   {label:"1H 结构重新转强 / 转弱",passed:trend==="LONG"?h1Long&&last1.close>last1.open:trend==="SHORT"?h1Short&&last1.close<last1.open:false}
+  ],"等待日线趋势中的 4H 回调，并由 1H 结构恢复确认；均线区域仅作近似观察区。"),
+  item("C · 极端行情反转",reversalLong?"LONG":reversalShort?"SHORT":"NEUTRAL",[
+   {label:"4H 刺破近 20 根高 / 低点后收回",passed:sweepLow||sweepHigh},
+   {label:"4H 收盘方向与收回方向一致",passed:sweepLow?last4.close>last4.open:sweepHigh?last4.close<last4.open:false},
+   {label:"1H 出现反向结构确认",passed:reversalLong||reversalShort},
+   {label:"反转方向明确",passed:reversalLong||reversalShort}
+  ],"仅将结构假突破收回列为候选；关键周线 / 日线区域仍需人工确认，不能仅凭单一指标抄底摸顶。")
+ ];
+}
+
 export default function Dashboard(){
  const [asset,setAsset]=useState<"BTC"|"ETH">("BTC");
  const [interval,setIntervalVal]=useState("1h");
@@ -39,6 +104,35 @@ export default function Dashboard(){
 
  const [equity,setEquity]=useState("10000");
  const [cycle,setCycle]=useState("5000");
+ const [scanResult,setScanResult]=useState<ScanState>({items:[],updatedAt:0,loading:true,error:""});
+
+ useEffect(()=>{
+  let active=true;
+  let busy=false;
+  const runScan=async()=>{
+   if(busy)return;
+   busy=true;
+   try{
+    const symbol=`${asset}USDT`;
+    const intervals=["1d","4h","1h"];
+    const responses=await Promise.all(intervals.map(async tf=>{
+     const response=await fetch(`/api/klines?symbol=${symbol}&interval=${tf}&limit=100`,{cache:"no-store"});
+     const data=await response.json();
+     if(!response.ok)throw new Error(data?.error||`${tf} K线加载失败`);
+     if(!Array.isArray(data))throw new Error(`${tf} K线格式不正确`);
+     return data as Candle[];
+    }));
+    if(!active)return;
+    const items=scanStrategies(responses[0],responses[1],responses[2]);
+    setScanResult({items,updatedAt:Date.now(),loading:false,error:items.length?"":"K线数量不足，无法完成多周期扫描"});
+   }catch(e){if(active)setScanResult(prev=>({...prev,loading:false,error:e instanceof Error?e.message:"策略扫描失败"}));}
+   finally{busy=false;}
+  };
+  setScanResult(prev=>({...prev,loading:true,error:""}));
+  runScan();
+  const timer=setInterval(runScan,30000);
+  return ()=>{active=false;clearInterval(timer);};
+ },[asset]);
 
  useEffect(()=>{
   let active=true;
@@ -131,26 +225,6 @@ export default function Dashboard(){
 
  const change=Number(tick?.priceChangePercent||0);
 
- const signals=useMemo(()=>[
-  {
-   name:"趋势突破",
-   badge:"等待确认",
-   score:52,
-   desc:"日线方向 + 4H 结构突破 + 成交量确认 + 1H 收盘确认。缺少任一条件，不追单。"
-  },
-  {
-   name:"趋势回调",
-   badge:"观察机会",
-   score:68,
-   desc:"趋势成立后，等待回踩前突破位、结构支撑或均线区域，寻找低风险入场。"
-  },
-  {
-   name:"极端反转",
-   badge:"辅助策略",
-   score:28,
-   desc:"仅在大周期关键位置出现加速、假突破收回及低周期结构转变时启用。"
-  }
- ],[]);
 
  const marketBias=change>1.5
   ?"短线偏强"
@@ -165,7 +239,7 @@ export default function Dashboard(){
     <div className="logo">LE</div>
     <div>
      <h1>老恶魔交易系统</h1>
-     <p>BTC / ETH TRADING TERMINAL · V1.3</p>
+     <p>BTC / ETH TRADING TERMINAL · V1.4</p>
     </div>
    </div>
    <div className="status">
@@ -272,26 +346,27 @@ export default function Dashboard(){
 
     <div className="panel">
      <div className="panel-title">
-      <h2>策略扫描器</h2>
-      <span className="eyebrow">RULE-BASED · NOT A SIGNAL SERVICE</span>
+      <h2>三大策略实时扫描器 · {asset}/USDT</h2>
+      <span className="eyebrow">MULTI-TIMEFRAME · 30S</span>
      </div>
-
-     <div className="section-row">
-      {signals.map(s=>
-       <div className="signal" key={s.name}>
-        <div className="signal-head">
-         <strong>{s.name}</strong>
-         <span className={`pill ${s.score<40?"short":s.score<60?"wait":""}`}>
-          {s.badge}
-         </span>
-        </div>
-        <div className="scorebar">
-         <span style={{width:`${s.score}%`}}/>
-        </div>
-        <p>{s.desc}</p>
-       </div>
-      )}
+     <div style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap",fontSize:11,color:"#8292a2",marginBottom:12}}>
+      <span>D1 定方向 → 4H 找结构 → 1H 确认</span>
+      <span>{scanResult.loading?"正在扫描…":scanResult.updatedAt?`更新于 ${new Date(scanResult.updatedAt).toLocaleTimeString()}`:"等待数据"}</span>
      </div>
+     {scanResult.error?<div className="warning">⚠️ {scanResult.error}</div>:<div className="section-row">
+      {scanResult.items.map(item=>{
+       const color=item.status==="条件满足"?"#24d5a2":item.status==="等待确认"?"#e6b65c":item.status==="观察机会"?"#65a9df":"#ef626c";
+       return <div className="signal" key={item.name}>
+        <div className="signal-head"><strong>{item.name}</strong><span className="pill" style={{color,borderColor:color}}>{item.status}</span></div>
+        <div style={{display:"flex",justifyContent:"space-between",margin:"10px 0",fontSize:11}}><span className="muted">规则条件完成度</span><strong style={{color}}>{item.score}%</strong></div>
+        <div className="scorebar"><span style={{width:`${item.score}%`,background:color}}/></div>
+        <div style={{display:"flex",justifyContent:"space-between",marginTop:12,fontSize:11}}><span className="muted">扫描方向</span><strong style={{color:item.direction==="LONG"?"#24d5a2":item.direction==="SHORT"?"#ef626c":"#8292a2"}}>{item.direction==="LONG"?"做多方向":item.direction==="SHORT"?"做空方向":"方向不明确"}</strong></div>
+        <div style={{display:"grid",gap:7,marginTop:12}}>{item.checks.map(check=><div key={check.label} style={{display:"flex",gap:8,fontSize:11,color:check.passed?"#b8c7d3":"#778797"}}><span style={{color:check.passed?"#24d5a2":"#ef626c"}}>{check.passed?"✓":"○"}</span>{check.label}</div>)}</div>
+        <p>{item.description}</p>
+       </div>;
+      })}
+     </div>}
+     <div className="warning">扫描只筛选已收盘 K 线的规则条件，不代表交易胜率或自动下单信号。策略 C 仍需人工确认更大周期关键区域；突破后的回踩也需人工检查。</div>
     </div>
 
     <div className="panel">
@@ -582,7 +657,7 @@ export default function Dashboard(){
   </div>
 
   <footer className="footer">
-   <span>LAOEMO SYSTEM · V1.3 · PUBLIC MARKET DATA</span>
+   <span>LAOEMO SYSTEM · V1.4 · STRATEGY SCANNER · PUBLIC MARKET DATA</span>
    <span>仅供研究与教育用途 · 不构成投资建议</span>
   </footer>
 
